@@ -1,0 +1,380 @@
+@page "/"
+@inject PhoneParserService PhoneParser
+@inject ExportService ExportService
+@inject IJSRuntime JSRuntime
+
+<PageTitle>PhoneFinder</PageTitle>
+
+<div class="phone-finder">
+    <section class="card">
+        <h2>Загрузка файла</h2>
+        <p>Выберите файл или используйте тестовый файл</p>
+
+        <div class="actions">
+            <!-- Загрузка файла через Blazor InputFile -->
+            <InputFile OnChange="OnFileSelected" accept=".txt,.xlsx,.docx" class="btn btn-secondary" />
+        </div>
+
+        @if (_selectedFileName != null)
+        {
+            <div class="file-info">
+                Выбран: <strong>@_selectedFileName</strong> (@(_selectedFileSize.HasValue ? FormatFileSize(_selectedFileSize.Value) : "неизвестно"))
+            </div>
+        }
+
+        @if (_isProcessing)
+        {
+            <div class="progress">
+                <div class="spinner"></div>
+                <span>@_statusMessage</span>
+            </div>
+        }
+    </section>
+
+    <!-- Логи -->
+    @if (_logMessages.Count > 0)
+    {
+        <section class="card log-section">
+            <h2>📋 Логи</h2>
+            <div class="log-container">
+                @foreach (var log in _logMessages)
+                {
+                    <div class="log-entry log-@log.Level">
+                        <span class="log-time">@log.Timestamp</span>
+                        <span class="log-level">[@log.Level]</span>
+                        <span class="log-message">@log.Message</span>
+                    </div>
+                }
+            </div>
+        </section>
+    }
+
+    @if (_phoneNumbers?.Count > 0)
+    {
+        <section class="card results">
+            <div class="results-header">
+                <h2>Найдено: @_phoneNumbers.Count номеров</h2>
+                <div class="export-buttons">
+                    <button class="btn btn-success" @onclick="@(() => ExportToFile("txt"))">💾 TXT</button>
+                    <button class="btn btn-success" @onclick="@(() => ExportToFile("xlsx"))">📊 XLSX</button>
+                    <button class="btn btn-success" @onclick="@(() => ExportToFile("docx"))">📄 DOCX</button>
+                    <button class="btn btn-success" @onclick="@(() => ExportToFile("csv"))">📋 CSV</button>
+                    <button class="btn btn-success" @onclick="@(() => ExportToFile("html"))">🌐 HTML</button>
+                </div>
+            </div>
+
+            <div class="stats">
+                <div class="stat-card">
+                    <div class="stat-value">@_phoneNumbers.Count</div>
+                    <div class="stat-label">Уникальных</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value">@_phoneNumbers.Sum(p => p.OccurrenceCount)</div>
+                    <div class="stat-label">Всего</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value">@_phoneNumbers.Count(p => p.CountryName?.Contains("Россия") == true || p.CountryName?.Contains("Казахстан") == true)</div>
+                    <div class="stat-label">Россия/КЗ</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value">@_phoneNumbers.Count(p => p.Type == PhoneNumbers.PhoneNumberType.MOBILE)</div>
+                    <div class="stat-label">Мобильных</div>
+                </div>
+            </div>
+
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>№</th>
+                            <th>Номер (E.164)</th>
+                            <th>Оригинал</th>
+                            <th>Страна</th>
+                            <th>Тип</th>
+                            <th>Повтор.</th>
+                            <th>Уверенность</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @for (int i = 0; i < _phoneNumbers.Count; i++)
+                        {
+                            var phone = _phoneNumbers[i];
+                            <tr>
+                                <td>@(i + 1)</td>
+                                <td class="phone-number">@phone.NormalizedNumber</td>
+                                <td class="original">@phone.OriginalNumber</td>
+                                <td>@phone.CountryName</td>
+                                <td>@phone.TypeName</td>
+                                <td>
+                                    <span class="badge @(phone.OccurrenceCount > 2 ? "badge-warning" : "badge-info")">
+                                        @phone.OccurrenceCount
+                                    </span>
+                                </td>
+                                <td>
+                                    <div class="confidence-bar">
+                                        <div class="confidence-fill" style="width: @phone.ConfidencePercentage%; background-color: @GetConfidenceColor(phone.ConfidencePercentage)"></div>
+                                    </div>
+                                    <span class="confidence-text">@phone.ConfidencePercentage%</span>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    }
+
+    @if (_hasError)
+    {
+        <div class="alert alert-error">
+            <strong>Ошибка:</strong> @_errorMessage
+        </div>
+    }
+
+    @if (_successMessage != null)
+    {
+        <div class="alert alert-success">
+            @_successMessage
+        </div>
+    }
+</div>
+
+@code {
+    private List<PhoneNumberInfo>? _phoneNumbers;
+    private bool _isProcessing;
+    private bool _hasError;
+    private string _errorMessage = string.Empty;
+    private string? _successMessage;
+    private string _statusMessage = "Готов";
+    private string? _selectedFileName;
+    private long? _selectedFileSize;
+    private List<LogEntry> _logMessages = new();
+
+    private class LogEntry
+    {
+        public string Timestamp { get; set; } = string.Empty;
+        public string Level { get; set; } = "INFO";
+        public string Message { get; set; } = string.Empty;
+    }
+
+    protected override void OnInitialized()
+    {
+        Log("Компонент инициализирован");
+    }
+
+    private void Log(string message, string level = "INFO")
+    {
+        var entry = new LogEntry
+        {
+            Timestamp = DateTime.Now.ToString("HH:mm:ss"),
+            Level = level,
+            Message = message
+        };
+        _logMessages.Add(entry);
+        Console.WriteLine($"[PhoneFinder] [{level}] {message}");
+        StateHasChanged();
+    }
+
+    private async Task LoadTestFile()
+    {
+        Log("========== НАЖАТА КНОПКА 'ТЕСТОВЫЙ ФАЙЛ' ==========");
+        
+        _hasError = false;
+        _errorMessage = string.Empty;
+        _successMessage = null;
+        _phoneNumbers = null;
+        _logMessages.Clear();
+        _isProcessing = true;
+        _statusMessage = "Загрузка test_phones.txt...";
+        _selectedFileName = "test_phones.txt";
+        StateHasChanged();
+
+        try
+        {
+            var filePath = @"C:\dotnet\PhoneFinder\test_phones.txt";
+            Log($"Путь к файлу: {filePath}");
+
+            if (!File.Exists(filePath))
+            {
+                Log($"Файл НЕ СУЩЕСТВУЕТ: {filePath}", "ERROR");
+                _hasError = true;
+                _errorMessage = $"Файл не найден: {filePath}";
+                _isProcessing = false;
+                StateHasChanged();
+                return;
+            }
+
+            Log("Файл существует, читаем...");
+
+            _phoneNumbers = await PhoneParser.ExtractFromServerFileAsync(filePath);
+
+            Log($"Результат: {_phoneNumbers.Count} уникальных номеров");
+
+            foreach (var phone in _phoneNumbers)
+            {
+                Log($"  {phone.NormalizedNumber} | {phone.OriginalNumber} | {phone.CountryName} | {phone.TypeName} | x{phone.OccurrenceCount}");
+            }
+
+            if (_phoneNumbers.Count == 0)
+            {
+                Log("Номера не найдены!", "WARN");
+                _hasError = true;
+                _errorMessage = "В файле не найдено телефонных номеров";
+            }
+            else
+            {
+                _successMessage = $"✅ Найдено {_phoneNumbers.Count} уникальных номеров!";
+                _statusMessage = "Готово!";
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"ИСКЛЮЧЕНИЕ: {ex.GetType().Name}: {ex.Message}", "ERROR");
+            Log($"StackTrace: {ex.Message}", "ERROR");
+            _hasError = true;
+            _errorMessage = $"Ошибка: {ex.Message}";
+            _statusMessage = "Ошибка";
+        }
+        finally
+        {
+            _isProcessing = false;
+            Log("========== ЗАВЕРШЕНО ==========");
+            StateHasChanged();
+        }
+    }
+
+    private async Task OnFileSelected(InputFileChangeEventArgs e)
+    {
+        var file = e.File;
+        if (file == null) return;
+
+        Log($"Выбран файл: {file.Name}, размер: {FormatFileSize(file.Size)}, тип: {file.ContentType}");
+
+        _hasError = false;
+        _errorMessage = string.Empty;
+        _successMessage = null;
+        _phoneNumbers = null;
+        _logMessages.Clear();
+        _isProcessing = true;
+        _statusMessage = "Обработка файла...";
+        _selectedFileName = file.Name;
+        _selectedFileSize = file.Size;
+        StateHasChanged();
+
+        try
+        {
+            // Лимит 50 МБ для загружаемых файлов
+            const long maxFileSize = 50 * 1024 * 1024;
+            
+            using var stream = file.OpenReadStream(maxFileSize);
+            
+            Log($"Открываем поток для чтения, размер: {file.Size} байт");
+
+            _phoneNumbers = await PhoneParser.ExtractPhoneNumbersFromFileAsync(stream, file.Name);
+
+            Log($"Результат: {_phoneNumbers.Count} уникальных номеров");
+
+            foreach (var phone in _phoneNumbers)
+            {
+                Log($"  {phone.NormalizedNumber} | {phone.OriginalNumber} | {phone.CountryName} | {phone.TypeName} | x{phone.OccurrenceCount}");
+            }
+
+            if (_phoneNumbers.Count == 0)
+            {
+                _hasError = true;
+                _errorMessage = "В файле не найдено телефонных номеров";
+            }
+            else
+            {
+                _successMessage = $"✅ Найдено {_phoneNumbers.Count} уникальных номеров!";
+                _statusMessage = "Готово!";
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"Ошибка: {ex.Message}", "ERROR");
+            _hasError = true;
+            _errorMessage = $"Ошибка: {ex.Message}";
+            _statusMessage = "Ошибка";
+        }
+        finally
+        {
+            _isProcessing = false;
+            Log("========== ЗАВЕРШЕНО ==========");
+            StateHasChanged();
+        }
+    }
+
+    private static string FormatFileSize(long bytes)
+    {
+        string[] sizes = { "Б", "КБ", "МБ", "ГБ" };
+        double len = bytes;
+        int order = 0;
+        while (len >= 1024 && order < sizes.Length - 1)
+        {
+            order++;
+            len = len / 1024;
+        }
+        return $"{len:0.##} {sizes[order]}";
+    }
+
+    private async Task ExportToFile(string format)
+    {
+        if (_phoneNumbers == null || _phoneNumbers.Count == 0) return;
+
+        try
+        {
+            byte[] fileBytes;
+            string fileName;
+            string contentType;
+
+            switch (format)
+            {
+                case "txt":
+                    fileBytes = await ExportService.ExportToTxtAsync(_phoneNumbers);
+                    fileName = "phone_numbers.txt";
+                    contentType = "text/plain";
+                    break;
+                case "xlsx":
+                    fileBytes = await ExportService.ExportToXlsxAsync(_phoneNumbers);
+                    fileName = "phone_numbers.xlsx";
+                    contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+                    break;
+                case "docx":
+                    fileBytes = await ExportService.ExportToDocxAsync(_phoneNumbers);
+                    fileName = "phone_numbers.docx";
+                    contentType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+                    break;
+                case "csv":
+                    fileBytes = await ExportService.ExportToCsvAsync(_phoneNumbers);
+                    fileName = "phone_numbers.csv";
+                    contentType = "text/csv";
+                    break;
+                case "html":
+                    fileBytes = await ExportService.ExportToHtmlAsync(_phoneNumbers);
+                    fileName = "phone_numbers.html";
+                    contentType = "text/html";
+                    break;
+                default:
+                    return;
+            }
+
+            var base64 = Convert.ToBase64String(fileBytes);
+            await JSRuntime.InvokeVoidAsync("phoneFinder.saveFile", fileName, base64, contentType);
+            _successMessage = $"Файл сохранён: {fileName}";
+            StateHasChanged();
+        }
+        catch (Exception ex)
+        {
+            _hasError = true;
+            _errorMessage = $"Ошибка сохранения: {ex.Message}";
+            StateHasChanged();
+        }
+    }
+
+    private static string GetConfidenceColor(int confidence)
+    {
+        return confidence > 50 ? "#4caf50" :
+               confidence > 20 ? "#ff9800" : "#f44336";
+    }
+}
